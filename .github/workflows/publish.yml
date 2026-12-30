@@ -1,0 +1,255 @@
+name: Publish reviewed Python SDK
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-publish-python
+  cancel-in-progress: false
+
+jobs:
+  detect-release:
+    name: Detect and validate release candidate
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.release.outputs.release }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Enforce publish-workflow credential isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKFLOW=.github/workflows/publish.yml
+          if grep -Eq '\$\{\{[[:space:]]*secrets\.' "$WORKFLOW"; then
+            echo "::error::SDK publishing must not reference registry or repository secrets."
+            exit 1
+          fi
+          if grep -Eq '^[[:space:]]+(NPM_TOKEN|NODE_AUTH_TOKEN|PACKAGIST_TOKEN|PYPI_TOKEN):' "$WORKFLOW"; then
+            echo "::error::SDK publishing must not declare registry credential variables."
+            exit 1
+          fi
+          if grep -Eq '^[[:space:]]+workflow_dispatch:' "$WORKFLOW"; then
+            echo "::error::Out-of-band workflow_dispatch publishing is forbidden."
+            exit 1
+          fi
+
+      - name: Parse release marker
+        id: release
+        shell: bash
+        env:
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [[ "$PR_HEAD_REF" != sdk-release/v* ]]; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SUBJECT=$(git log -1 --format=%s)
+          if [[ ! "$SUBJECT" =~ ^sdk\[release\]:\ ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+              echo "::error::SDK candidate commits must use the exact sdk[release]: <semver> subject."
+              exit 1
+            fi
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          VERSION="${BASH_REMATCH[1]}"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            if [ "$SUBJECT" != "$PR_TITLE" ]; then
+              echo "::error::SDK candidate PR title must equal its commit subject."
+              exit 1
+            fi
+            if [ "$PR_HEAD_REF" != "sdk-release/v${VERSION}" ]; then
+              echo "::error::SDK candidate branch must be sdk-release/v${VERSION}."
+              exit 1
+            fi
+          fi
+
+          test -f .revkeen-release.json
+          SDK_VERSION="$VERSION" EXPECTED_LANGUAGE=python node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          const manifest = JSON.parse(fs.readFileSync(".revkeen-release.json", "utf8"));
+          if (manifest.schemaVersion !== 1) throw new Error("Unsupported .revkeen-release.json schema");
+          if (manifest.language !== process.env.EXPECTED_LANGUAGE) throw new Error("Release manifest language mismatch");
+          if (manifest.version !== process.env.SDK_VERSION) throw new Error("Release manifest version mismatch");
+          if (manifest.source?.repository !== "RevKeen/revkeen") throw new Error("Release manifest source repository mismatch");
+          if (!/^[0-9a-f]{40}$/.test(manifest.source?.sha || "")) throw new Error("Release manifest source SHA is invalid");
+          if (manifest.source?.commitSubject !== `sdk[release]: ${process.env.SDK_VERSION}`) throw new Error("Release manifest source subject mismatch");
+          NODE
+
+          MANIFEST_SOURCE=$(node -p "require('./.revkeen-release.json').source.sha")
+          SOURCE_SHA=$(git log -1 --format=%B | sed -n 's/^Source: //p' | tail -1)
+          if [ "$SOURCE_SHA" != "$MANIFEST_SOURCE" ]; then
+            echo "::error::Release commit Source trailer must match .revkeen-release.json."
+            exit 1
+          fi
+
+          PACKAGE_VERSION=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' revkeen/_version.py)
+          if [ "$PACKAGE_VERSION" != "$VERSION" ]; then
+            echo "::error::revkeen/_version.py version $PACKAGE_VERSION does not match release marker $VERSION."
+            exit 1
+          fi
+
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: Validate SDK release candidate
+    needs: detect-release
+    if: needs.detect-release.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    # This job installs dependencies and runs their code. It holds no token that can publish: only the
+    # workflow-level contents: read applies, and there is no id-token.
+    outputs:
+      dist_sha256: ${{ steps.dist.outputs.dist_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.10"
+          enable-cache: false
+
+      - name: Build the package from the audited source
+        run: uv build --out-dir "$RUNNER_TEMP/dist"
+
+      - name: Check and test the built wheel on the oldest supported Python
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv venv --python 3.10 "$RUNNER_TEMP/venv"
+          export VIRTUAL_ENV="$RUNNER_TEMP/venv" PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          uv pip install --group pyproject.toml:dev "$RUNNER_TEMP"/dist/*.whl
+          ruff check .
+          mypy --config-file pyproject.toml
+          # From another directory, so the tests import the installed wheel and not the checkout.
+          cd "$RUNNER_TEMP"
+          python -W error -m pytest -q --rootdir "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/tests"
+
+      - name: Require the release version in the built files
+        shell: bash
+        env:
+          VERSION: ${{ needs.detect-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED=$(printf '%s\n' "revkeen-${VERSION}-py3-none-any.whl" "revkeen-${VERSION}.tar.gz")
+          ACTUAL=$(find "$RUNNER_TEMP/dist" -type f ! -name .gitignore -printf '%f\n' | LC_ALL=C sort)
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Unexpected built files: ${ACTUAL}"
+            exit 1
+          fi
+
+      - name: Fingerprint the built files
+        id: dist
+        shell: bash
+        working-directory: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          DIGEST=$(sha256sum -- *.whl *.tar.gz | sha256sum | cut -d' ' -f1)
+          echo "dist_sha256=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the built files for the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-python-dist
+          path: |
+            ${{ runner.temp }}/dist/*.whl
+            ${{ runner.temp }}/dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Approve, tag, and publish Python SDK
+    needs:
+      - detect-release
+      - validate
+    if: github.event_name == 'push' && needs.detect-release.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    environment: sdk-release-python
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Enforce reviewed release sentinel
+        env:
+          REVIEW_GATE: ${{ vars.SDK_RELEASE_REVIEW_GATE }}
+        run: |
+          if [ "$REVIEW_GATE" != "enabled" ]; then
+            echo "::error::sdk-release-python is missing the reviewed release sentinel."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Fetch the files built from this source
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-python-dist
+          path: dist
+
+      - name: Verify the files are the validated build
+        env:
+          EXPECTED: ${{ needs.validate.outputs.dist_sha256 }}
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ACTUAL=$(sha256sum -- *.whl *.tar.gz | sha256sum | cut -d' ' -f1)
+          if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::dist/ does not match the build the validate job fingerprinted (expected ${EXPECTED:-none}, got ${ACTUAL})."
+            exit 1
+          fi
+
+      - name: Require unused PyPI version
+        env:
+          VERSION: ${{ needs.detect-release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          STATUS=$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/revkeen/${VERSION}/json")
+          if [ "$STATUS" != "404" ]; then
+            echo "::error::Could not prove that revkeen ${VERSION} is unused on PyPI (HTTP ${STATUS})."
+            exit 1
+          fi
+
+      - name: Create immutable release tag
+        env:
+          VERSION: ${{ needs.detect-release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          git config user.name "RevKeen Bot"
+          git config user.email "bot@revkeen.com"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}"
+            test "$(git rev-list -n 1 "${TAG}")" = "$GITHUB_SHA"
+          else
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: Publish through PyPI trusted publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
