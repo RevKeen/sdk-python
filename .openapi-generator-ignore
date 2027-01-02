@@ -1,0 +1,25 @@
+# Generated files are never hand-edited. Add narrowly scoped exclusions here.
+
+# The request layer in packages/sdk-extras/python/runtime replaces the generator's.
+/revkeen/api_client.py
+/revkeen/api_response.py
+/revkeen/configuration.py
+/revkeen/exceptions.py
+/revkeen/rest.py
+
+# Generator test stubs are create-once and make .openapi-generator/FILES drift on rerun.
+test/**
+
+# The package uses pyproject.toml, its own README and the docs site.
+/README.md
+/docs/**
+/git_push.sh
+/requirements.txt
+/setup.cfg
+/setup.py
+/test-requirements.txt
+/tox.ini
+/.gitignore
+/.gitlab-ci.yml
+/.travis.yml
+/.github/**
